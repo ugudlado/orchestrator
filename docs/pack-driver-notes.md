@@ -26,21 +26,19 @@ status: active
 repo_root: <abs repo path> # check-rerun (archive lookup)
 user_input: | # load-ticket-context: brief text, or a ticket id
   <ticket text>
-ticket_id: "" # set = ticket steps sync; "" = they no-op
 workflow_plan: { main: { nodes: [] } } # check-rerun iterates it; must exist
 tokens: [] # yours: gate approvals
 step_history: [] # yours: [{step, status, attempt, route, tier, model}]
 ```
 
-| key                       | read by                                                 |
-| ------------------------- | ------------------------------------------------------- |
-| `change_id` / `slug`      | check-rerun, load-ticket-context                        |
-| `schema`                  | create-worktree (branch name)                           |
-| `repo_root`               | check-rerun                                             |
-| `user_input`              | load-ticket-context                                     |
-| `ticket_id`               | ticket-sync (start/review/qa), ticket-done, check-rerun |
-| `workflow_plan`           | check-rerun (crashes if the key is absent)              |
-| `worktree_path`, `branch` | merged from `recorded.state_patch`; become env vars     |
+| key                       | read by                                             |
+| ------------------------- | --------------------------------------------------- |
+| `change_id` / `slug`      | check-rerun, load-ticket-context                    |
+| `schema`                  | create-worktree (branch name)                       |
+| `repo_root`               | check-rerun                                         |
+| `user_input`              | load-ticket-context                                 |
+| `workflow_plan`           | check-rerun (crashes if the key is absent)          |
+| `worktree_path`, `branch` | merged from `recorded.state_patch`; become env vars |
 
 ## Environment
 
@@ -65,24 +63,26 @@ in it:
 
 ### Everything else you set
 
-| var                                               | needed by                               | notes                                                      |
-| ------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------- |
-| `STATE_YAML_PATH`, `ORCHESTRATOR_STATE_YAML_PATH` | most scripts                            | absolute                                                   |
-| `ORCHESTRATOR_ATTEMPT`                            | scripts that log it                     | your count                                                 |
-| `ORCHESTRATOR_PYTHON`                             | workflow-report, persist-learnings      | an interpreter that can import `pyyaml`                    |
-| `BRANCH`                                          | merge-to-main, remove-worktree, archive | from `state_patch`                                         |
-| `ARCHIVE_PATH`                                    | archive-completed-change, ticket-done   | from mark-change-completed's `state_patch`                 |
-| `WORKTREE_BASE_DIR`                               | create-worktree                         | where worktrees go; default `$HOME/code/feature_worktrees` |
-| `BACKLOG_URL`, `BACKLOG_TOKEN`                    | ticket steps                            | **leave unset to run offline**                             |
-| `CLAUDE_CODE_REMOTE`                              | create-worktree                         | `true` makes it a no-op                                    |
+| var                                                  | needed by                                     | notes                                                                       |
+| ---------------------------------------------------- | --------------------------------------------- | --------------------------------------------------------------------------- |
+| `STATE_YAML_PATH`, `ORCHESTRATOR_STATE_YAML_PATH`    | most scripts                                  | absolute                                                                    |
+| `ORCHESTRATOR_ATTEMPT`                               | scripts that log it                           | your count                                                                  |
+| `ORCHESTRATOR_PYTHON`                                | workflow-report, persist-learnings            | an interpreter that can import `pyyaml`                                     |
+| `BRANCH`                                             | merge-to-main, remove-worktree, archive       | from `state_patch`                                                          |
+| `ARCHIVE_PATH`                                       | archive-completed-change                      | from mark-change-completed's `state_patch`                                  |
+| `WORKTREE_BASE_DIR`                                  | create-worktree                               | where worktrees go; default `$HOME/code/feature_worktrees`                  |
+| `BACKLOG_URL`, `BACKLOG_TOKEN`, `BACKLOG_PROJECT_ID` | `lib/ticket/set-status.sh`, `fetch-ticket.sh` | driver-side status changes and ticket fetch; **leave unset to run offline** |
+| `CLAUDE_CODE_REMOTE`                                 | create-worktree                               | `true` makes it a no-op                                                     |
 
-## Offline ticketing
+## Ticketing
 
-With `BACKLOG_URL`/`BACKLOG_TOKEN` unset, `backlog_api_ticketing` returns
-empty: every ticket step (`ticket-start`, `ticket-review`, `ticket-qa`,
-`ticket-done`) prints a completed JSON line and exits 0, and
-`load-ticket-context` writes `user_input` to `ticket-context.md` as the brief.
-That is the supported offline path — no backlog is needed.
+`load-ticket-context` is the only ticket step: a read-only judgment step that
+writes `ticket-context.md` (and `ticket.json` for a real ticket id). Ticket
+status changes are not workflow steps; the driver owns them (see `DRIVER.md`
+in the pack) and may call `lib/ticket/set-status.sh <ID> "<state>"` for the
+backlog tracker. With `BACKLOG_URL`/`BACKLOG_TOKEN` unset there is no backlog:
+`load-ticket-context` uses `user_input` as the brief and the driver simply
+skips status changes. That is the supported offline path.
 
 ## Per-step quirks
 
@@ -126,7 +126,7 @@ rebases onto `origin/HEAD`, runs the repo's full verification, pushes the
 branch and opens a PR with evidence. It never merges; the worktree stays and
 the ticket is left open until the PR merges.
 
-All five work with **no git remote** and never push. Verified by dry run.
+All four work with **no git remote** and never push. Verified by dry run.
 
 | step                       | env it needs                                              | what it does                                                                                                                                                      |
 | -------------------------- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -134,26 +134,16 @@ All five work with **no git remote** and never push. Verified by dry run.
 | `archive-completed-change` | `REPO_ROOT`, `CHANGE_ID`, `WORKTREE_ROOT`, `ARCHIVE_PATH` | moves `spec/changes/<slug>/` → `spec/changes/archive/<slug>/`, commits in the worktree                                                                            |
 | `merge-to-main`            | `REPO_ROOT`, `BRANCH`, `CHANGE_ID`, `STATE_YAML_PATH`     | detects the default branch (`origin/HEAD`, else local `main`/`master`), checks out, `git merge --no-ff`. **Local only — no push.** Aborts on conflict and exits 1 |
 | `remove-worktree`          | `REPO_ROOT`, `BRANCH`, `WORKTREE_PATH`, `STATE_YAML_PATH` | `git worktree remove`; keeps the branch                                                                                                                           |
-| `ticket-done`              | `REPO_ROOT`, `STATE_YAML_PATH`                            | ticket → Done; no-ops offline                                                                                                                                     |
 
 `merge-to-main` runs from `REPO_ROOT`, not the worktree, and checks out the
 default branch there. Run `remove-worktree` after it, not before.
 
-## `human-review` (feature workflow)
+## `pr-signoff` is the human review
 
-A judgment step that pauses for a person. Its `decision` enum is
-`approved | rework | await_input`, with `fail_on: [rework]`.
-
-- **approved** → `--out '{"decision":"approved"}'` → the run advances.
-- **rework** → `--out '{"decision":"rework","reset_to":"<step>"}'` → the engine
-  derives failure from `fail_on` and routes to `reset_to` (`route: reset_to`).
-  Legal targets on `feature`: `explore`, `ux-design`, `design`, `implement`.
-  Without `reset_to` it falls back to the static `on_failure: implement`.
-- **await_input** → the engine returns `needs_you` with an `await_input`
-  payload. Relay it to the user (never self-answer), then re-run the step with
-  their answer as User direction and report the resulting `approved`/`rework`.
-
-`intake-research`'s `intake_status: await_input` gets the same handling.
+`feature` has no `human-review` step. The `pr-signoff` gate is the human
+review, and rework feedback goes through PR review. `intake-research`'s
+`intake_status: await_input` is relayed to the user (never self-answered), then
+the step is re-run with their answer as User direction.
 
 ## Upstream fixes this pack needs
 
@@ -175,9 +165,6 @@ Found while driving `patch` and `feature` end to end. None are engine bugs.
 6. **`implement/SKILL.md`** carries a dangling COMPLETION template, references
    `prompt.md` paths that no longer exist, and asks the worker for
    `tokens_in`/`tokens_out`/`duration_s` it cannot measure.
-7. **`ticket-sync` no-op is indistinguishable from success** — offline it
-   prints `{"ticket_status_set": "<status>"}` and exits 0 whether or not a
-   ticket was touched, so a misconfigured backlog looks like a working one.
-8. **`learn`'s charter says the staging file goes in the state dir**, but its
+7. **`learn`'s charter says the staging file goes in the state dir**, but its
    contract renders `out.proposed_scenarios` into the artifacts dir, and
    `persist-learnings` reads the state dir. Three places, two answers.
