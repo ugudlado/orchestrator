@@ -498,6 +498,103 @@ def test_prompt_path_roots_actually_contain_the_step_dirs(pack, repo):
         )
 
 
+def _steps_entries():
+    return [{"id": "think"}]
+
+
+def _pulled_copy(tmp_path, pack, *, source_layout="config", entries=("steps/think",), write_lock=True):
+    """A pulled copy of `pack` plus a source checkout holding the same steps."""
+    import shutil
+
+    source = tmp_path / "src"
+    root = source / "config" if source_layout == "config" else source
+    shutil.copytree(pack, root)
+    copy = tmp_path / "pulled"
+    shutil.copytree(pack, copy)
+    if write_lock:
+        (copy / "config-lock.yaml").write_text(
+            yaml.safe_dump({"source": str(source), "entries": list(entries)}), encoding="utf-8"
+        )
+    return copy, root
+
+
+def test_prompt_dirs_translate_to_the_lock_source(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map, _prompt_roots
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["think"] == str(src_root.resolve() / "steps" / "think")
+    assert str(src_root.resolve()) in _prompt_roots(copy).split(os.pathsep)
+
+
+def test_prompt_dirs_translate_to_a_flat_source(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, src_root = _pulled_copy(tmp_path, pack, source_layout="flat")
+    assert _prompt_dir_map(_steps_entries(), copy)["think"] == str(src_root.resolve() / "steps" / "think")
+
+
+def test_prompt_dirs_keep_the_pulled_path_without_a_lock(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, _ = _pulled_copy(tmp_path, pack, write_lock=False)
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["think"] == str((copy / "steps" / "think").resolve())
+
+
+def test_prompt_dirs_keep_the_pulled_path_when_source_is_missing(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, _ = _pulled_copy(tmp_path, pack)
+    (copy / "config-lock.yaml").write_text(
+        yaml.safe_dump({"source": str(tmp_path / "gone"), "entries": ["steps/think"]}), encoding="utf-8"
+    )
+    assert _prompt_dir_map(_steps_entries(), copy)["think"] == str((copy / "steps" / "think").resolve())
+
+
+def _skill_home(tmp_path, monkeypatch, *roles):
+    skills = tmp_path / "skills-home"
+    real = tmp_path / "skills-real"
+    skills.mkdir()
+    for role in roles:
+        (real / role).mkdir(parents=True)
+        (real / role / "SKILL.md").write_text(f"# {role}\n", encoding="utf-8")
+        (skills / role).symlink_to(real / role)
+    monkeypatch.setenv("ORCHESTRATOR_SKILLS_DIR", str(skills))
+    return real
+
+
+def test_role_skill_is_added_and_resolved(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map, _prompt_roots
+
+    real = _skill_home(tmp_path, monkeypatch, "thinker")
+    (pack / "steps" / "think" / "SKILL.md").write_text(
+        "Before acting, read the installed `thinker` skill's `SKILL.md`.\n", encoding="utf-8"
+    )
+    dirs = _prompt_dir_map(_steps_entries(), pack)
+    assert dirs["thinker"] == str((real / "thinker").resolve())
+    assert dirs["think"].endswith("steps/think")
+    assert str((real / "thinker").resolve()) in _prompt_roots(pack, _steps_entries()).split(os.pathsep)
+
+
+def test_role_skill_never_overrides_a_step_id(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    _skill_home(tmp_path, monkeypatch, "think")
+    (pack / "steps" / "think" / "SKILL.md").write_text(
+        "Before acting, read the installed `think` skill's `SKILL.md`.\n", encoding="utf-8"
+    )
+    assert _prompt_dir_map(_steps_entries(), pack)["think"].endswith("steps/think")
+
+
+def test_role_skill_without_skill_md_is_ignored(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    _skill_home(tmp_path, monkeypatch)
+    (pack / "steps" / "think" / "SKILL.md").write_text("read the installed `ghost` skill's `SKILL.md`\n", encoding="utf-8")
+    assert "ghost" not in _prompt_dir_map(_steps_entries(), pack)
+
+
 def test_an_omitted_optional_artifact_is_accepted(pack, repo):
     """`ux-design` declares optional outs; a driver must not write stubs."""
     (repo / "spec" / "changes" / "s1").mkdir(parents=True)
