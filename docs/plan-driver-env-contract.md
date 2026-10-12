@@ -89,9 +89,8 @@ telemetry vars of any kind.
 ### Pack (`ugudlado/workflows`) — separate repo, separate PR
 
 1. Scripts that `${STATE_YAML_PATH:?}` / grep the state file
-   (`lib/ticket/ticket-sync.sh`, `create-worktree`, `load-ticket-context`,
-   `merge-to-main`, `remove-worktree`, `archive-completed-change`,
-   `ticket-done`) read `TICKET_ID`, `WORKTREE_PATH`, `CHANGE_ID` from env
+   (`lib/ticket/set-status.sh`, `create-worktree`, `load-ticket-context`,
+   `merge-to-main`, `remove-worktree`, `archive-completed-change`) read `TICKET_ID`, `WORKTREE_PATH`, `CHANGE_ID` from env
    instead. After this the "pack scripts read STATE_YAML_PATH" blocker on
    core-only is gone.
 2. `load-ticket-context` writes under `WORKTREE_PATH`, not `REPO_ROOT` —
