@@ -498,6 +498,149 @@ def test_prompt_path_roots_actually_contain_the_step_dirs(pack, repo):
         )
 
 
+def _steps_entries():
+    return [{"id": "think"}]
+
+
+def _pulled_copy(tmp_path, pack, *, source_layout="config", entries=("steps/think",), write_lock=True):
+    """A pulled copy of `pack` plus a source checkout holding the same steps."""
+    import shutil
+
+    source = tmp_path / "src"
+    root = source / "config" if source_layout == "config" else source
+    shutil.copytree(pack, root)
+    copy = tmp_path / "pulled"
+    shutil.copytree(pack, copy)
+    if write_lock:
+        (copy / "config-lock.yaml").write_text(
+            yaml.safe_dump({"source": str(source), "entries": list(entries)}), encoding="utf-8"
+        )
+    return copy, root
+
+
+def test_prompt_dirs_translate_to_the_lock_source(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map, _prompt_roots
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["think"] == str(src_root.resolve() / "steps" / "think")
+    assert str(src_root.resolve()) in _prompt_roots(copy).split(os.pathsep)
+
+
+def test_prompt_dirs_translate_to_a_flat_source(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, src_root = _pulled_copy(tmp_path, pack, source_layout="flat")
+    assert _prompt_dir_map(_steps_entries(), copy)["think"] == str(src_root.resolve() / "steps" / "think")
+
+
+def test_prompt_dirs_keep_the_pulled_path_without_a_lock(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, _ = _pulled_copy(tmp_path, pack, write_lock=False)
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["think"] == str((copy / "steps" / "think").resolve())
+
+
+def test_prompt_dirs_keep_the_pulled_path_when_source_is_missing(pack, repo, tmp_path):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, _ = _pulled_copy(tmp_path, pack)
+    (copy / "config-lock.yaml").write_text(
+        yaml.safe_dump({"source": str(tmp_path / "gone"), "entries": ["steps/think"]}), encoding="utf-8"
+    )
+    assert _prompt_dir_map(_steps_entries(), copy)["think"] == str((copy / "steps" / "think").resolve())
+
+
+def _skill_home(tmp_path, monkeypatch, *roles):
+    skills = tmp_path / "skills-home"
+    real = tmp_path / "skills-real"
+    skills.mkdir()
+    for role in roles:
+        (real / role).mkdir(parents=True)
+        (real / role / "SKILL.md").write_text(f"# {role}\n", encoding="utf-8")
+        (skills / role).symlink_to(real / role)
+    monkeypatch.setenv("ORCHESTRATOR_SKILLS_DIR", str(skills))
+    return real
+
+
+def test_role_skill_is_added_and_resolved(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map, _prompt_roots
+
+    real = _skill_home(tmp_path, monkeypatch, "thinker")
+    (pack / "steps" / "think" / "SKILL.md").write_text(
+        "Before acting, read the installed `thinker` skill's `SKILL.md`.\n", encoding="utf-8"
+    )
+    dirs = _prompt_dir_map(_steps_entries(), pack)
+    assert dirs["thinker"] == str((real / "thinker").resolve())
+    assert dirs["think"].endswith("steps/think")
+    assert str((real / "thinker").resolve()) in _prompt_roots(pack, _steps_entries()).split(os.pathsep)
+
+
+def test_role_skill_never_overrides_a_step_id(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    _skill_home(tmp_path, monkeypatch, "think")
+    (pack / "steps" / "think" / "SKILL.md").write_text(
+        "Before acting, read the installed `think` skill's `SKILL.md`.\n", encoding="utf-8"
+    )
+    assert _prompt_dir_map(_steps_entries(), pack)["think"].endswith("steps/think")
+
+
+def test_role_skill_without_skill_md_is_ignored(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    _skill_home(tmp_path, monkeypatch)
+    (pack / "steps" / "think" / "SKILL.md").write_text("read the installed `ghost` skill's `SKILL.md`\n", encoding="utf-8")
+    assert "ghost" not in _prompt_dir_map(_steps_entries(), pack)
+
+
+def test_prompt_roots_list_the_source_before_the_pulled_copy(pack, tmp_path):
+    """persist-learnings takes the first root holding a charter: source must win."""
+    from orchestrator_next.nextstep import _prompt_roots
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    roots = _prompt_roots(copy, _steps_entries()).split(os.pathsep)
+    assert roots[0] == str(src_root.resolve())
+    assert roots.index(str(src_root.resolve())) < roots.index(str(copy))
+
+
+def test_role_skill_prefers_the_source_pack_skills_dir(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    decoy = _skill_home(tmp_path, monkeypatch, "thinker")  # ORCHESTRATOR_SKILLS_DIR has one too
+    suite = src_root.parent / "skills" / "thinker"
+    suite.mkdir(parents=True)
+    (suite / "SKILL.md").write_text("# thinker\n", encoding="utf-8")
+    (copy / "steps" / "think" / "SKILL.md").write_text(
+        "read the installed `thinker` skill's `SKILL.md`\n", encoding="utf-8"
+    )
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["thinker"] == str(suite.resolve())
+    assert dirs["thinker"] != str((decoy / "thinker").resolve())
+
+
+def test_build_step_env_for_a_locked_pack_end_to_end(pack, repo, tmp_path, monkeypatch):
+    """The env a driver gets: source-first roots, source charter dirs, source-pack role skills."""
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    _skill_home(tmp_path, monkeypatch)
+    suite = src_root.parent / "skills" / "thinker"
+    suite.mkdir(parents=True)
+    (suite / "SKILL.md").write_text("# thinker\n", encoding="utf-8")
+    (copy / "steps" / "think" / "SKILL.md").write_text(
+        "read the installed `thinker` skill's `SKILL.md`\n", encoding="utf-8"
+    )
+    env = _next(copy, repo)["payload"]["env"]
+    roots = env["ORCHESTRATOR_PROMPT_PATH"].split(os.pathsep)
+    dirs = json.loads(env["ORCHESTRATOR_PROMPT_DIRS"])
+    assert roots[0] == str(src_root.resolve())
+    assert dirs["think"] == str(src_root.resolve() / "steps" / "think")
+    assert dirs["thinker"] == str(suite.resolve())
+    assert str(suite.resolve()) in roots
+    assert all(Path(r).is_dir() for r in roots)
+
+
 def test_an_omitted_optional_artifact_is_accepted(pack, repo):
     """`ux-design` declares optional outs; a driver must not write stubs."""
     (repo / "spec" / "changes" / "s1").mkdir(parents=True)
@@ -624,7 +767,7 @@ def test_artifacts_dir_is_the_base_and_beats_artifacts_root(pack, repo):
 def test_out_artifact_check_uses_artifacts_dir_from_any_cwd(pack, repo, tmp_path):
     adir = tmp_path / "elsewhere"
     adir.mkdir()
-    kw = dict(after="think", status="completed", artifacts_dir=str(adir))
+    kw = {"after": "think", "status": "completed", "artifacts_dir": str(adir)}
     out = {"notes": str(adir / "notes.md"), "complexity": "S", "verdict": "pass"}
     assert _next(pack, repo, out=out, **kw)["status"] == "error"  # file missing
     (adir / "notes.md").write_text("x\n", encoding="utf-8")
@@ -639,7 +782,7 @@ def test_cli_rejects_a_relative_artifacts_dir(pack, repo):
     p = subprocess.run(
         [sys.executable, "-m", "orchestrator_next", "next", "mini", "--config", str(pack),
          "--slug", "s1", "--artifacts-dir", "rel/dir"],
-        capture_output=True, text=True,
+        check=False, capture_output=True, text=True,
     )
     assert p.returncode == 3
     assert json.loads(p.stdout)["status"] == "error"

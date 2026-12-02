@@ -56,6 +56,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -309,7 +310,110 @@ def failing_verdict(contract: Any, out: dict[str, Any] | None) -> str:
     return ""
 
 
-def _prompt_roots(config_root: Path) -> str:
+_ROLE_SKILL_RE = re.compile(r"installed\s+`([A-Za-z0-9][\w.-]*)`\s+skill")
+
+
+def _source_pack_root(config_root: Path) -> Path | None:
+    """The pack checkout a pulled config copy came from, if it is still there.
+
+    ``config_root`` is often a pulled copy (``.orchestrator/workflows``) of a
+    pack whose ``config-lock.yaml`` records ``source``. Learned scenarios must
+    land in that source, not in the throwaway copy. The pack root inside the
+    source is ``<source>/config`` when it holds the lock's entries, else
+    ``<source>`` itself; neither matching means keep the pulled path.
+    """
+    try:
+        lock = yaml.safe_load((Path(config_root) / "config-lock.yaml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(lock, dict) or not isinstance(lock.get("source"), str):
+        return None
+    source = Path(lock["source"]).expanduser()
+    if not source.is_dir():
+        return None
+    entries = [e for e in (lock.get("entries") or []) if isinstance(e, str) and e]
+    for candidate in (source / "config", source):
+        if candidate.is_dir() and any((candidate / e).exists() for e in entries):
+            return candidate.resolve()
+    return None
+
+
+def _to_source(path: str, config_root: Path, source: Path | None) -> str:
+    """Re-root ``path`` from the pulled config copy onto the source pack, if it exists there."""
+    if source is None:
+        return path
+    for root in (Path(config_root), Path(config_root).resolve()):
+        try:
+            rel = Path(path).relative_to(root)
+        except ValueError:
+            continue
+        moved = source / rel
+        return str(moved) if moved.exists() else path
+    return path
+
+
+def _skill_search_dirs(config_root: Path, source: Path | None) -> list[Path]:
+    """Where a role skill (`<dir>/<role>/SKILL.md`) is looked up, first hit wins.
+
+    1. ``<source pack parent>/skills`` (the pack's own suites; the source pack
+       when the config is a pulled copy, else the pack itself),
+    2. ``$ORCHESTRATOR_SKILLS_DIR``,
+    3. ``~/code/agent-skills``,
+    4. ``~/.agents/skills`` (the installed-skills default; it usually lacks the
+       dev-role suites, so it comes last).
+    """
+    base = source if source is not None else Path(config_root)
+    dirs = [base.parent / "skills"]
+    override = os.environ.get("ORCHESTRATOR_SKILLS_DIR")
+    if override:
+        dirs.append(Path(override).expanduser())
+    dirs.append(Path("~/code/agent-skills").expanduser())
+    dirs.append(Path("~/.agents/skills").expanduser())
+    return dirs
+
+
+def _role_skill_dirs(
+    entries: list[dict[str, Any]], config_root: Path, source: Path | None = None
+) -> dict[str, str]:
+    """role → resolved installed-skill dir for agent steps whose charter names one.
+
+    A charter says "read the installed `<role>` skill's `SKILL.md`"; the skill
+    owns its own eval suite, so the learn step may target it by role name.
+    ``source`` is the lock's source pack root (see ``_source_pack_root``).
+    """
+    search = _skill_search_dirs(config_root, source)
+    roles: dict[str, str] = {}
+    for entry in entries:
+        if entry.get("_gate"):
+            continue
+        try:
+            contract = load_contract_for_step(entry["id"], config_root)
+            if not (isinstance(contract, AgentStepContract) and contract.prompt_path):
+                continue
+            text = Path(contract.prompt_path).read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        for role in _ROLE_SKILL_RE.findall(text):
+            if role in roles:
+                continue
+            for skills_dir in search:
+                try:
+                    resolved = (skills_dir / role).resolve()
+                except (OSError, RuntimeError):
+                    continue
+                if (resolved / "SKILL.md").is_file():
+                    roles[role] = str(resolved)
+                    break
+    return roles
+
+
+def _prompt_roots(
+    config_root: Path,
+    entries: list[dict[str, Any]] | None = None,
+    *,
+    source: Path | None = None,
+    role_dirs: dict[str, str] | None = None,
+) -> str:
     """The roots a step's charter dir may live under, os.pathsep-joined.
 
     This is a *confinement* list, not the charter search path: a pack script
@@ -318,19 +422,46 @@ def _prompt_roots(config_root: Path) -> str:
     the pack. Both layouts are allowed — charters inside the step dir
     (``<pack>/steps/<id>``) and the ``skills/`` convention beside the pack —
     and only dirs that exist are offered, so a nonexistent root cannot make
-    every legitimate path look unconfined.
+    every legitimate path look unconfined. A pulled config also offers its
+    source pack, and each role skill a charter names is offered too.
+
+    Order matters: persist-learnings' ``resolve_charter_dir`` takes the first
+    root that holds a charter, so the source pack goes FIRST. Learnings must
+    land there, never in the throwaway pulled copy.
     """
-    roots = [Path(config_root), Path(config_root).parent / "skills"]
-    return os.pathsep.join(str(r) for r in roots if r.is_dir())
+    if source is None:
+        source = _source_pack_root(config_root)
+    roots = [source] if source is not None else []
+    roots += [Path(config_root), Path(config_root).parent / "skills"]
+    if role_dirs is None and entries:
+        role_dirs = _role_skill_dirs(entries, config_root, source)
+    roots.extend(Path(d) for d in (role_dirs or {}).values())
+    seen: list[str] = []
+    for r in roots:
+        if r.is_dir() and str(r) not in seen:
+            seen.append(str(r))
+    return os.pathsep.join(seen)
 
 
-def _prompt_dir_map(entries: list[dict[str, Any]], config_root: Path) -> dict[str, str]:
+def _prompt_dir_map(
+    entries: list[dict[str, Any]],
+    config_root: Path,
+    *,
+    source: Path | None = None,
+    role_dirs: dict[str, str] | None = None,
+) -> dict[str, str]:
     """step_id → charter dir for every judgment step in this workflow.
 
     Config-derived, so the engine can answer it without any run state. The
     learn charter needs it to know where a proposed scenario could land.
+    Dirs are re-rooted onto the lock's source pack when config_root is a
+    pulled copy, and role skills are added by role name (never over a step id).
     """
     dirs: dict[str, str] = {}
+    if source is None:
+        source = _source_pack_root(config_root)
+    if role_dirs is None:
+        role_dirs = _role_skill_dirs(entries, config_root, source)
     for entry in entries:
         step_id = entry["id"]
         if step_id in dirs or entry.get("_gate"):
@@ -340,7 +471,9 @@ def _prompt_dir_map(entries: list[dict[str, Any]], config_root: Path) -> dict[st
         except (OSError, ValueError):
             continue
         if isinstance(contract, AgentStepContract) and contract.prompt_dir:
-            dirs[step_id] = contract.prompt_dir
+            dirs[step_id] = _to_source(contract.prompt_dir, config_root, source)
+    for role, role_dir in role_dirs.items():
+        dirs.setdefault(role, role_dir)
     return dirs
 
 
@@ -426,8 +559,11 @@ def build_step(
     """Build the ready-step answer for one workflow entry."""
     step_id = entry["id"]
     base = artifacts_base(doc, slug, artifacts_dir)
-    prompt_dirs = _prompt_dir_map(entries, config_root)
-    prompt_path_env = _prompt_roots(config_root)
+    # Resolve the source pack and role skills once; both helpers share them.
+    source = _source_pack_root(config_root)
+    role_dirs = _role_skill_dirs(entries, config_root, source)
+    prompt_dirs = _prompt_dir_map(entries, config_root, source=source, role_dirs=role_dirs)
+    prompt_path_env = _prompt_roots(config_root, entries, source=source, role_dirs=role_dirs)
     result: dict[str, Any] = {
         "status": "ready",
         "step_id": step_id,

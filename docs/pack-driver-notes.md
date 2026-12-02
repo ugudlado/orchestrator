@@ -32,15 +32,15 @@ tokens: [] # yours: gate approvals
 step_history: [] # yours: [{step, status, attempt, route, tier, model}]
 ```
 
-| key                       | read by                                                 |
-| ------------------------- | ------------------------------------------------------- |
-| `change_id` / `slug`      | check-rerun, load-ticket-context                        |
-| `schema`                  | create-worktree (branch name)                           |
-| `repo_root`               | check-rerun                                             |
-| `user_input`              | load-ticket-context                                     |
-| `ticket_id`               | check-rerun                                             |
-| `workflow_plan`           | check-rerun (crashes if the key is absent)              |
-| `worktree_path`, `branch` | merged from `recorded.state_patch`; become env vars     |
+| key                       | read by                                             |
+| ------------------------- | --------------------------------------------------- |
+| `change_id` / `slug`      | check-rerun, load-ticket-context                    |
+| `schema`                  | create-worktree (branch name)                       |
+| `repo_root`               | check-rerun                                         |
+| `user_input`              | load-ticket-context                                 |
+| `ticket_id`               | check-rerun                                         |
+| `workflow_plan`           | check-rerun (crashes if the key is absent)          |
+| `worktree_path`, `branch` | merged from `recorded.state_patch`; become env vars |
 
 ## Environment
 
@@ -109,6 +109,18 @@ allowed. It also has a dead branch calling
 `orchestrator pack publish-scenarios` — a verb that no longer exists — guarded
 by `command -v orchestrator`, so it no-ops unless an unrelated `orchestrator`
 binary is on PATH with `ORCHESTRATOR_PACK` set. Leave `ORCHESTRATOR_PACK` unset.
+
+Learn targets and where they resolve. The engine puts the lock's **source pack
+first** in `ORCHESTRATOR_PROMPT_PATH` (then the pulled copy), so
+`resolve_charter_dir` writes learnings to the source, not the throwaway copy.
+Role skills a charter names (`read the installed <role> skill`) are looked up
+in order: `<source pack parent>/skills/<role>`, `$ORCHESTRATOR_SKILLS_DIR/<role>`,
+`~/code/agent-skills/<role>`, `~/.agents/skills/<role>`; the first with a
+`SKILL.md` wins. `~/.agents/skills` normally lacks the developer, explorer,
+designer, code-reviewer, design-reviewer and learner suites, so set
+`ORCHESTRATOR_SKILLS_DIR` if yours live elsewhere. persist-learnings commits
+on whatever branch `~/code/workflows` has checked out; keep that checkout on
+the branch you want learnings on.
 
 **workflow-report** — in the upstream pack this imports the deleted
 `orchestrator_next.report`. The scratch copy is patched to fold the driver's
