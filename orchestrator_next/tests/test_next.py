@@ -595,6 +595,52 @@ def test_role_skill_without_skill_md_is_ignored(pack, repo, tmp_path, monkeypatc
     assert "ghost" not in _prompt_dir_map(_steps_entries(), pack)
 
 
+def test_prompt_roots_list_the_source_before_the_pulled_copy(pack, tmp_path):
+    """persist-learnings takes the first root holding a charter: source must win."""
+    from orchestrator_next.nextstep import _prompt_roots
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    roots = _prompt_roots(copy, _steps_entries()).split(os.pathsep)
+    assert roots[0] == str(src_root.resolve())
+    assert roots.index(str(src_root.resolve())) < roots.index(str(copy))
+
+
+def test_role_skill_prefers_the_source_pack_skills_dir(pack, repo, tmp_path, monkeypatch):
+    from orchestrator_next.nextstep import _prompt_dir_map
+
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    decoy = _skill_home(tmp_path, monkeypatch, "thinker")  # ORCHESTRATOR_SKILLS_DIR has one too
+    suite = src_root.parent / "skills" / "thinker"
+    suite.mkdir(parents=True)
+    (suite / "SKILL.md").write_text("# thinker\n", encoding="utf-8")
+    (copy / "steps" / "think" / "SKILL.md").write_text(
+        "read the installed `thinker` skill's `SKILL.md`\n", encoding="utf-8"
+    )
+    dirs = _prompt_dir_map(_steps_entries(), copy)
+    assert dirs["thinker"] == str(suite.resolve())
+    assert dirs["thinker"] != str((decoy / "thinker").resolve())
+
+
+def test_build_step_env_for_a_locked_pack_end_to_end(pack, repo, tmp_path, monkeypatch):
+    """The env a driver gets: source-first roots, source charter dirs, source-pack role skills."""
+    copy, src_root = _pulled_copy(tmp_path, pack)
+    _skill_home(tmp_path, monkeypatch)
+    suite = src_root.parent / "skills" / "thinker"
+    suite.mkdir(parents=True)
+    (suite / "SKILL.md").write_text("# thinker\n", encoding="utf-8")
+    (copy / "steps" / "think" / "SKILL.md").write_text(
+        "read the installed `thinker` skill's `SKILL.md`\n", encoding="utf-8"
+    )
+    env = _next(copy, repo)["payload"]["env"]
+    roots = env["ORCHESTRATOR_PROMPT_PATH"].split(os.pathsep)
+    dirs = json.loads(env["ORCHESTRATOR_PROMPT_DIRS"])
+    assert roots[0] == str(src_root.resolve())
+    assert dirs["think"] == str(src_root.resolve() / "steps" / "think")
+    assert dirs["thinker"] == str(suite.resolve())
+    assert str(suite.resolve()) in roots
+    assert all(Path(r).is_dir() for r in roots)
+
+
 def test_an_omitted_optional_artifact_is_accepted(pack, repo):
     """`ux-design` declares optional outs; a driver must not write stubs."""
     (repo / "spec" / "changes" / "s1").mkdir(parents=True)
