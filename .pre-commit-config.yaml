@@ -22,7 +22,7 @@ repos:
     hooks:
       - id: prettier
         types_or: [yaml, markdown, json]
-        exclude: ^spec/changes/ # archived state files are not formatted
+        exclude: ^(spec/changes/|AGENTS\.md$) # archived state files are not formatted; AGENTS.md carries the verbatim shared-rules block
 
   - repo: local
     hooks:
