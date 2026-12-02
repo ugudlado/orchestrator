@@ -721,7 +721,7 @@ def test_artifacts_dir_is_the_base_and_beats_artifacts_root(pack, repo):
 def test_out_artifact_check_uses_artifacts_dir_from_any_cwd(pack, repo, tmp_path):
     adir = tmp_path / "elsewhere"
     adir.mkdir()
-    kw = dict(after="think", status="completed", artifacts_dir=str(adir))
+    kw = {"after": "think", "status": "completed", "artifacts_dir": str(adir)}
     out = {"notes": str(adir / "notes.md"), "complexity": "S", "verdict": "pass"}
     assert _next(pack, repo, out=out, **kw)["status"] == "error"  # file missing
     (adir / "notes.md").write_text("x\n", encoding="utf-8")
@@ -736,7 +736,7 @@ def test_cli_rejects_a_relative_artifacts_dir(pack, repo):
     p = subprocess.run(
         [sys.executable, "-m", "orchestrator_next", "next", "mini", "--config", str(pack),
          "--slug", "s1", "--artifacts-dir", "rel/dir"],
-        capture_output=True, text=True,
+        check=False, capture_output=True, text=True,
     )
     assert p.returncode == 3
     assert json.loads(p.stdout)["status"] == "error"
